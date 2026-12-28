@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         StudyStar 刷课助手 - 免登录版
-// @version      1.2.1
+// @version      1.2.2
 // @description  免登录、开箱即用的刷课助手。支持超星学习通、弘成教育、知到智慧树、职教云、中国大学MOOC等平台。功能：视频自动播放、自动答题、视频倍速、字体解密。内置多题库顺序搜题（先免费后付费）。
 // @author       StudyStar
 // @license      MIT
@@ -647,6 +647,7 @@
         }
         if (typeof data?.answer !== "string") return null;
         if (/未找到|暂无答案|未搜索到/.test(data.answer)) return null;
+        if (env.type === "multiple") return this._isValidAnswer(data.answer) ? data.answer : null;
         return this._canonicalBankAnswer(data.answer.split("#"), env);
       } catch {
         return null;
@@ -722,6 +723,7 @@
           .flatMap((v) => String(v).split("#"))
           .map((v) => v.trim())
           .filter(Boolean);
+        if (env.type === "multiple" && this._isValidAnswer(parts.join("#"))) return parts.join("#");
         return this._canonicalBankAnswer(parts, env);
       } catch {
         return null;
@@ -752,6 +754,7 @@
           : typeof raw === "string"
             ? raw.split("#").map((v) => v.trim())
             : [];
+        if (env.type === "multiple" && this._isValidAnswer(parts.join("#"))) return parts.join("#");
         return this._canonicalBankAnswer(parts, env);
       } catch {
         return null;
@@ -976,6 +979,55 @@
       return `${t}\n${opts}`;
     },
 
+    // 多选必须完整匹配；先保留选项内部标点，再尝试拆分。
+    _multiKeys(answer, options) {
+      const raw = String(answer ?? "").trim();
+      if (!raw || raw.length > 800 || options.length < 2 ||
+          new Set(options).size !== options.length) return null;
+      const norm = v => v.replace(/^[A-Ha-h][.、．:：)）]\s*/, "").replace(/\s+/g, "");
+      const exact = v => {
+        const hits = options.filter(o => norm(o) === norm(v));
+        return hits.length === 1 ? hits[0] : null;
+      };
+      const one = v => {
+        if (options.includes(v)) return v;
+        if (/^[A-H]$/i.test(v)) return options[v.toUpperCase().charCodeAt(0)-65];
+        return exact(v);
+      };
+      const value = raw.replace(/^(?:参考答案|正确答案|答案)\s*[:：]\s*/, "");
+      if (options.includes(value)) return null;
+      const finish = parts => {
+        const keys = [...new Set(parts)];
+        return keys.length >= 2 && keys.every(Boolean) ? keys : null;
+      };
+      const letters = value.normalize("NFKC");
+      if (/^[A-H](?:[\s,、;#|/]*[A-H])+$/i.test(letters))
+        return finish(letters.toUpperCase().match(/[A-H]/g).map(one));
+      // 只有分隔符两侧均为完整选项时才拆开，避免把公式里的逗号拆错。
+      const parts = value.split(/[#\n|]+/).map(v => v.trim()).filter(Boolean);
+      const keys = [];
+      for (const part of parts) {
+        const key = one(part);
+        if (key) { keys.push(key); continue; }
+        const tokens = part.split(/[,，;；、]/).map(v => v.trim());
+        if (tokens.length > 80) return null;
+        const paths = [ [] ];
+        for (let i = 0; i < tokens.length; i++) {
+          if (paths[i] === undefined) continue;
+          for (let j = i + 1; j <= tokens.length; j++) {
+            const text = tokens.slice(i,j).join(",");
+            const matches = options.filter(o =>
+              norm(o).replace(/[，;；、]/g,",") === norm(text));
+            const hit = one(text) || (matches.length === 1 && matches[0]);
+            if (hit) paths[j] = paths[j] !== undefined || !paths[i] ? false : [...paths[i], hit];
+          }
+        }
+        if (!paths[tokens.length]) return null;
+        keys.push(...paths[tokens.length]);
+      }
+      return finish(keys);
+    },
+
     _answerMatchesOptions(answer, optionsStr) {
       if (!answer || !String(optionsStr || "").trim()) return true;
       const keys = String(optionsStr)
@@ -1034,6 +1086,12 @@
           log.add(`正在请求 ${api.name}…`, "info");
           const result = await this._request(api, env);
           if (!result) continue;
+          if (env.type === "multiple") {
+            const keys = this._multiKeys(result, env.optionList || this._splitBankOptions(env.options));
+            if (keys && keys.every(k => !k.includes("#"))) return keys.join("#");
+            log.add(api.name + " 多选答案不完整或无法逐项匹配，已跳过", "warning");
+            continue;
+          }
           if (
             validateOptions &&
             env.options &&
@@ -1058,7 +1116,8 @@
       const options = context.options || "";
       const searchQuery = this._buildSearchQuery(title, options);
 
-      const cached = this._cacheGet(searchQuery);
+      const cacheKey = JSON.stringify([context.type, searchQuery, context.optionList]);
+      const cached = this._cacheGet(cacheKey);
       if (cached) {
         log.add("题库缓存命中", "info");
         return cached;
@@ -1069,6 +1128,7 @@
         searchQuery,
         options,
         type: context.type || "",
+        optionList: context.optionList,
       };
 
       // 1) 免费题库：icodef v4 → v3 → 全能搜题 → 蜂巢（命中即停）
@@ -1077,7 +1137,7 @@
         validateOptions: true,
       });
       if (answer) {
-        this._cacheSet(searchQuery, answer);
+        this._cacheSet(cacheKey, answer);
         return answer;
       }
 
@@ -1087,7 +1147,7 @@
         log.add("免费题库均未命中，尝试言溪…", "info");
         answer = await this._tryApis(enncyApis, env);
         if (answer) {
-          this._cacheSet(searchQuery, answer);
+          this._cacheSet(cacheKey, answer);
           return answer;
         }
         log.add("言溪未命中", "warning");
@@ -1104,7 +1164,7 @@
         );
         answer = await this._tryApis(zeApis, env);
         if (answer) {
-          this._cacheSet(searchQuery, answer);
+          this._cacheSet(cacheKey, answer);
           return answer;
         }
       }
@@ -1115,7 +1175,7 @@
         log.add("继续尝试已启用的扩展题库…", "info");
         answer = await this._tryApis(extendedApis, env);
         if (answer) {
-          this._cacheSet(searchQuery, answer);
+          this._cacheSet(cacheKey, answer);
           return answer;
         }
       }
@@ -1373,6 +1433,9 @@
   };
 
   const resolveChaoxingQuestionType = (el, typeText, optionTexts) => {
+    if (/多选|多项选择|X型题/i.test(typeText || "")) return "1";
+    if (el.querySelector('input[type="checkbox"], [role="checkbox"]') &&
+        !el.querySelector('input[type="radio"]')) return "1";
     const typeInput = el.querySelector(
       'input[name^="type"], input[id^="answertype"]',
     );
@@ -1452,6 +1515,8 @@
 
     _isOptionSelected(el) {
       if (!el) return false;
+      if (el.checked || el.matches?.(".selected, .check_answer, .check_answer_dx") ||
+          el.querySelector?.('[aria-checked="true"], input:checked')) return true;
       if (el.getAttribute && el.getAttribute("aria-checked") === "true")
         return true;
       if (
@@ -1474,7 +1539,7 @@
     },
 
     async processQuestions(questions, doc, win, startIndex = 0) {
-      let correctCount = 0;
+      let filledCount = 0;
 
       for (let i = 0; i < questions.length; i++) {
         const q = questions[i];
@@ -1491,17 +1556,19 @@
               ? q.optionTexts.join("\n")
               : Object.keys(q.options || {}).join("\n"),
           type: mapTypeForApi(q.type),
+          optionList: q.optionTexts?.length ? q.optionTexts : Object.keys(q.options || {}),
         });
 
         if (answerText) {
           log.add(
-            `第 ${i + 1} 题找到答案: ${answerText.substring(0, 50)}`,
+            `第 ${startIndex + i + 1} 题找到答案: ${answerText.substring(0, 50)}`,
             "success",
           );
           q.answer = answerText;
           const filled = await this._fillAnswer(q, doc, win);
+          if (q.type === "1") q.needsReview = !filled;
           if (filled) {
-            correctCount++;
+            filledCount++;
           } else if (
             q.type === "0" ||
             q.type === "1" ||
@@ -1513,10 +1580,11 @@
               "warning",
             );
           } else {
-            correctCount++;
+            filledCount++;
           }
         } else {
-          log.add(`第 ${i + 1} 题未找到答案`, "warning");
+          log.add(`第 ${startIndex + i + 1} 题未找到答案`, "warning");
+          if (q.type === "1") q.needsReview = true;
           q.answer = "未找到答案";
         }
 
@@ -1525,10 +1593,10 @@
 
       const rate =
         questions.length > 0
-          ? Math.round((correctCount / questions.length) * 100)
+          ? Math.round((filledCount / questions.length) * 100)
           : 0;
       log.add(
-        `本轮答题完成: ${correctCount}/${questions.length} (正确率 ${rate}%)`,
+        `本轮答题完成: ${filledCount}/${questions.length} (填写率 ${rate}%)`,
         rate > 60 ? "success" : "warning",
       );
       return rate;
@@ -1574,45 +1642,29 @@
       const type = question.type;
       const answer = question.answer;
       const context = question.context;
+      if (type === "1") {
+        const options = question.options || {};
+        const names = Object.keys(options);
+        const order = question.optionTexts?.length ? question.optionTexts : names;
+        const keys = AnswerSearch._multiKeys(answer, order);
+        if (!keys || keys.some(k => !options[k])) return false;
+        const selected = k => this._isOptionSelected(options[k]);
+        // 保留手动选择，存在冲突时交给用户核对。
+        if (names.some(k => selected(k) && !keys.includes(k))) return false;
+        for (const key of keys) {
+          if (!selected(key)) await this._clickOption(options[key], context, true);
+        }
+        await sleep(200);
+        return names.every(k => options[k].isConnected !== false &&
+          selected(k) === keys.includes(k));
+      }
 
       if (
         type === "0" ||
-        type === "1" ||
         (type === "999" && Object.keys(question.options || {}).length)
       ) {
-        const effectiveType = type === "999" ? "0" : type;
-        // 单选题答案常含逗号（如「单用户,多任务」），不能按逗号拆分
-        const answerParts =
-          effectiveType === "0"
-            ? [answer.trim()]
-            : answer
-                .split(/[#;；,，\n]/)
-                .map((a) => a.trim())
-                .filter(Boolean);
-
-        const selected = new Set();
-        let clicked = false;
-
-        for (const ans of answerParts) {
-          const key = this._resolveOptionKey(ans, question.options);
-          if (key && !selected.has(key)) {
-            if (await this._clickOption(question.options[key], context)) {
-              clicked = true;
-            }
-            selected.add(key);
-          }
-        }
-
-        if (!clicked && effectiveType === "0") {
-          const key = this._resolveOptionKey(answer.trim(), question.options);
-          if (
-            key &&
-            (await this._clickOption(question.options[key], context))
-          ) {
-            clicked = true;
-          }
-        }
-
+        const key = this._resolveOptionKey(answer.trim(), question.options);
+        const clicked = key && await this._clickOption(question.options[key], context);
         await sleep(200);
         return clicked || this._isQuestionFilled(question);
       }
@@ -1690,25 +1742,19 @@
       return false;
     },
 
-    async _clickOption(el, context) {
+    async _clickOption(el, context, multiple = false) {
       if (!el) return false;
       if (this._isOptionSelected(el)) return true;
 
       const win = unsafeWindow || window;
 
-      // 考试页：与 chaoxing 一致，优先点 .answerBg，且跳过已选项
-      if (context === "ks") {
-        if (
-          el.querySelector &&
-          (el.querySelector(".check_answer") ||
-            el.querySelector(".check_answer_dx"))
-        ) {
-          return true;
-        }
-        try {
-          el.click();
-          if (this._isOptionSelected(el)) return true;
-        } catch {}
+      if (multiple || context === "ks") {
+        // 只触发一次，避免异步更新时重复点击把勾选取消。
+        const target = context === "ks" ? el :
+          el.querySelector('input[type="checkbox"], [role="checkbox"]') || el.querySelector(".answer_p, label") || el;
+        try { target.click(); } catch { return false; }
+        for (let i = 0; i < 10 && !this._isOptionSelected(el); i++) await sleep(50);
+        return this._isOptionSelected(el);
       }
 
       const targets = [
@@ -2120,6 +2166,10 @@
           unsafeWindow,
           questionIndex,
         );
+        if (questions.some(q => q.needsReview)) {
+          log.add("有多选题未完整勾选，请手动核对，本轮暂停翻页和交卷", "warning");
+          return;
+        }
         questionIndex += questions.length;
         round++;
 
@@ -2252,11 +2302,15 @@
           }
 
           title = cleanTitle(title);
+          if (!typeText || !/单选|多选|判断|填空|多项选择/.test(typeText)) {
+            const heading = el.querySelector("h3, .question-type, .subject_type")?.textContent || "";
+            if (/^.{0,16}[（(【\[]?\s*(多选题|多项选择题|X型题)/i.test(heading.trim())) typeText = "多选题";
+          }
           typeText = typeText.replace(/[\[\]【】\s]/g, "").trim();
 
           let qType = "999";
           if (mode === "zj") {
-            qType = QuestionType[typeText] || "999";
+            qType = resolveChaoxingQuestionType(el, typeText, optionTexts);
           } else {
             qType = resolveChaoxingQuestionType(el, typeText, optionTexts);
           }
@@ -2418,12 +2472,14 @@
             ) {
               type = "3";
             } else if (optionTexts.length > 0) {
-              type = optionTexts.length <= 4 ? "0" : "1";
+              type = el.querySelector('input[type="checkbox"], [role="checkbox"]') || optionTexts.length > 4 ? "1" : "0";
             } else {
               type = "2";
             }
           }
 
+          if (el.querySelector('input[type="checkbox"], [role="checkbox"]') ||
+              /多选|多项选择|X型题/i.test(typeEl?.textContent || "")) type = "1";
           questions.push({
             element: el,
             type,
@@ -3286,7 +3342,7 @@
               <div style="display:flex;justify-content:space-between;"><span>播放进度</span><span id="st-progress-val">--</span></div>
               <div style="display:flex;justify-content:space-between;"><span>当前倍速</span><span id="st-rate-val">${Config.get("playbackRate")}x</span></div>
               <div style="display:flex;justify-content:space-between;"><span>答题状态</span><span id="st-answer-val" style="color:#999;">空闲</span></div>
-              <div style="margin-top:6px;padding-top:6px;border-top:1px solid #eee;display:flex;justify-content:space-between;"><span>版本</span><span style="color:#999;">v1.2.1</span></div>
+              <div style="margin-top:6px;padding-top:6px;border-top:1px solid #eee;display:flex;justify-content:space-between;"><span>版本</span><span style="color:#999;">v1.2.2</span></div>
             </div>
           </div>
           <div class="tab-content" id="tc-log" style="display:none;"></div>
