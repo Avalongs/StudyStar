@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         StudyStar 刷课助手 - 免登录版
-// @version      1.2.0
+// @version      1.2.1
 // @description  免登录、开箱即用的刷课助手。支持超星学习通、弘成教育、知到智慧树、职教云、中国大学MOOC等平台。功能：视频自动播放、自动答题、视频倍速、字体解密。内置多题库顺序搜题（先免费后付费）。
 // @author       StudyStar
 // @license      MIT
@@ -107,11 +107,18 @@
       similarityThreshold: 50,
       enableQuestionCache: true,
       enableApiIcodef: true,
-      practiceFree:true, practiceHive:true, practiceHai:true, practiceMeto:true, haiToken:"", poolToken:"", metoToken:"",
       enableApiEnncy: false,
       enncyToken: "",
       enableApiZaizhexue: false,
       zaizhexueToken: "",
+      // 扩展题库沿用旧配置键，升级后保留用户已保存的开关和凭据
+      practiceFree: true,
+      practiceHive: true,
+      practiceHai: true,
+      practiceMeto: true,
+      haiToken: "",
+      poolToken: "",
+      metoToken: "",
       apiTimeout: 8000,
       panelX: 20,
       panelY: 100,
@@ -550,6 +557,207 @@
       return false;
     },
 
+    // ---- 扩展题库：沿用「练习」页的严格题干/选项核对规则 ----
+
+    _normalizeBankText(value) {
+      return String(value ?? "")
+        .normalize("NFKC")
+        .replace(/[\s。?？?！!、,，:：“”"'()]/gu, "");
+    },
+
+    _briefBankTitle(value) {
+      return String(value ?? "")
+        .replace(/[。?？\s]*(?:[（(]\s*[）)])?[。?？\s]*$/u, "")
+        .trim();
+    },
+
+    _splitBankOptions(options) {
+      if (Array.isArray(options)) {
+        return options.map((v) => String(v).trim()).filter(Boolean);
+      }
+      return String(options || "")
+        .split("\n")
+        .map((v) => v.trim())
+        .filter(Boolean);
+    },
+
+    // 只有能唯一定位到页面选项时才接受答案，避免近似选项或顺序不符时误填
+    _matchUniqueBankOption(text, options) {
+      const target = this._normalizeBankText(text);
+      if (!target) return -1;
+      const hits = [];
+      options.forEach((option, index) => {
+        if (this._normalizeBankText(option) === target) hits.push(index);
+      });
+      return hits.length === 1 ? hits[0] : -1;
+    },
+
+    // 将已核对的答案规范为页面选项原文，供自动填答直接匹配
+    _canonicalBankAnswer(parts, env) {
+      const options = this._splitBankOptions(env.options);
+      const cleaned = parts
+        .map((v) => String(v ?? "").trim())
+        .filter(Boolean);
+      if (!cleaned.length) return null;
+      if (!options.length) {
+        if (/下列|以下|表述中/.test(env.title)) return null;
+        const answer = cleaned.join("#").slice(0, 800);
+        return this._isValidAnswer(answer) ? answer : null;
+      }
+
+      const indexes = [];
+      for (const part of cleaned) {
+        const index = this._matchUniqueBankOption(part, options);
+        if (index < 0) return null;
+        if (!indexes.includes(index)) indexes.push(index);
+      }
+      if (
+        (env.type === "single" || env.type === "judgement") &&
+        indexes.length !== 1
+      ) {
+        return null;
+      }
+      return indexes.map((index) => options[index]).join("#");
+    },
+
+    _splitHiveOptions(raw) {
+      return String(raw || "")
+        .split(/(?:^|[,，])\s*(?=[A-Za-z]\s*[.、．:：)）\]】])/)
+        .map((v) =>
+          v
+            .replace(/^[A-Za-z]\s*[.、．:：)）\]】]\s*/, "")
+            .trim(),
+        )
+        .filter(Boolean);
+    },
+
+    _parseFreeBankResponse(text, env) {
+      try {
+        const response = JSON.parse(text);
+        const data = response && response.data;
+        if (+response?.code === 201 && !data) return null;
+        if (+response?.code !== 200) return null;
+        const original = data?.content || data?.question || "";
+        if (
+          !original ||
+          this._normalizeBankText(original) !==
+            this._normalizeBankText(env.title)
+        ) {
+          return null;
+        }
+        if (typeof data?.answer !== "string") return null;
+        if (/未找到|暂无答案|未搜索到/.test(data.answer)) return null;
+        return this._canonicalBankAnswer(data.answer.split("#"), env);
+      } catch {
+        return null;
+      }
+    },
+
+    _parseHiveBankResponse(text, env) {
+      try {
+        const response = JSON.parse(text);
+        const rows = response?.data?.list;
+        if (!Array.isArray(rows)) return null;
+        const hits = rows.filter(
+          (row) =>
+            this._normalizeBankText(row.question || row.text || "") ===
+            this._normalizeBankText(env.title),
+        );
+        if (hits.length !== 1) return null;
+        const row = hits[0];
+        if (row.hideAnswer) return null;
+        const options = this._splitBankOptions(env.options);
+        const answer = Array.isArray(row.answer)
+          ? row.answer.join("#")
+          : row.answer;
+        if (typeof answer !== "string" || !answer.trim()) return null;
+        const raw = answer.trim();
+
+        // 先按选项原文核对；判断题的 True/False 等文本也在这里处理
+        const literal = this._canonicalBankAnswer(raw.split("#"), env);
+        if (literal) return literal;
+
+        // 字母答案必须同接口返回的 answer_options 顺序与页面选项完全一致
+        if (!/^[A-Za-z](?:[\s,，、;；]*[A-Za-z])*$/.test(raw)) return null;
+        const letters = raw.replace(/[^A-Za-z]/g, "").toUpperCase();
+        if (!/^[A-H]+$/.test(letters)) return null;
+        const bankOptions = this._splitHiveOptions(row.answer_options);
+        if (
+          !options.length ||
+          bankOptions.length !== options.length ||
+          !bankOptions.every(
+            (value, index) =>
+              this._normalizeBankText(value) ===
+              this._normalizeBankText(options[index]),
+          )
+        ) {
+          return null;
+        }
+        const indexes = [
+          ...new Set([...letters].map((ch) => ch.charCodeAt(0) - 65)),
+        ];
+        if (indexes.some((index) => index < 0 || index >= options.length)) {
+          return null;
+        }
+        if (
+          (env.type === "single" || env.type === "judgement") &&
+          indexes.length !== 1
+        ) {
+          return null;
+        }
+        return indexes.map((index) => options[index]).join("#");
+      } catch {
+        return null;
+      }
+    },
+
+    _parseHaiBankResponse(text, env) {
+      try {
+        const response = JSON.parse(text);
+        if (+response?.code !== 200) return null;
+        const raw = response?.data?.answer;
+        if (raw === undefined || raw === null) return null;
+        const parts = (Array.isArray(raw) ? raw : [raw])
+          .filter((v) => v !== undefined && v !== null)
+          .flatMap((v) => String(v).split("#"))
+          .map((v) => v.trim())
+          .filter(Boolean);
+        return this._canonicalBankAnswer(parts, env);
+      } catch {
+        return null;
+      }
+    },
+
+    _parseMetoBankResponse(text, env) {
+      try {
+        const response = JSON.parse(text);
+        const rows = response?.results;
+        if (!Array.isArray(rows)) return null;
+        const hits = rows.filter(
+          (row) =>
+            this._normalizeBankText(row.question || row.text || "") ===
+            this._normalizeBankText(env.title),
+        );
+        if (hits.length !== 1) return null;
+        const row = hits[0];
+        if (row.hideAnswer) return null;
+        let raw = row.answer;
+        if (typeof raw === "string") {
+          try {
+            raw = JSON.parse(raw);
+          } catch {}
+        }
+        const parts = Array.isArray(raw)
+          ? raw.map((v) => String(v ?? "").trim())
+          : typeof raw === "string"
+            ? raw.split("#").map((v) => v.trim())
+            : [];
+        return this._canonicalBankAnswer(parts, env);
+      } catch {
+        return null;
+      }
+    },
+
     apis: [
       {
         name: "icodef题库",
@@ -580,6 +788,42 @@
           };
         },
         parseResponse: parseIcodefResponse,
+      },
+      {
+        name: "全能搜题",
+        tier: 0,
+        anonymous: true,
+        enabled: () => Config.get("practiceFree") !== false,
+        url: "https://study.jszkk.com/api/open/seek",
+        method: "GET",
+        buildRequest(env) {
+          return {
+            params: { q: AnswerSearch._briefBankTitle(env.title) },
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          };
+        },
+        parseResponse(text, env) {
+          return AnswerSearch._parseFreeBankResponse(text, env);
+        },
+      },
+      {
+        name: "蜂巢免费",
+        tier: 0,
+        anonymous: true,
+        enabled: () => Config.get("practiceHive") !== false,
+        url: "https://www.hive-net.cn/backend/course/search",
+        method: "GET",
+        buildRequest(env) {
+          return {
+            params: {
+              token: "free",
+              question: AnswerSearch._briefBankTitle(env.title),
+            },
+          };
+        },
+        parseResponse(text, env) {
+          return AnswerSearch._parseHiveBankResponse(text, env);
+        },
       },
       {
         name: "言溪题库",
@@ -673,6 +917,56 @@
           return null;
         },
       },
+      {
+        name: "题库海",
+        tier: 3,
+        anonymous: true,
+        enabled: () => Config.get("practiceHai") !== false,
+        url: "https://api.tikuhai.com/search",
+        method: "POST",
+        buildRequest(env) {
+          return {
+            headers: { "Content-Type": "application/json" },
+            data: JSON.stringify({
+              question: env.title,
+              options: AnswerSearch._splitBankOptions(env.options),
+              type: 1,
+              key: String(Config.get("haiToken") || "").trim(),
+            }),
+          };
+        },
+        parseResponse(text, env) {
+          return AnswerSearch._parseHaiBankResponse(text, env);
+        },
+      },
+      {
+        name: "MeTo",
+        tier: 3,
+        anonymous: true,
+        enabled: () =>
+          Config.get("practiceMeto") !== false &&
+          String(Config.get("poolToken") || "").trim() &&
+          String(Config.get("metoToken") || "").trim(),
+        url: "https://m.metst.cn/tiku/api/v1/queryProblems",
+        method: "POST",
+        buildRequest(env) {
+          return {
+            headers: { "Content-Type": "application/json" },
+            data: JSON.stringify({
+              poolId: String(Config.get("poolToken") || "").trim(),
+              token: String(Config.get("metoToken") || "").trim(),
+              querry: {
+                operator: "contains",
+                argument1: "problemText",
+                argument2: AnswerSearch._briefBankTitle(env.title),
+              },
+            }),
+          };
+        },
+        parseResponse(text, env) {
+          return AnswerSearch._parseMetoBankResponse(text, env);
+        },
+      },
     ],
 
     _buildSearchQuery(title, optionsStr) {
@@ -690,6 +984,10 @@
         .filter(Boolean);
       if (!keys.length) return true;
       const opts = Object.fromEntries(keys.map((k) => [k, null]));
+      // 先核对整段答案，避免含逗号/顿号的单个正确选项被错误拆分
+      const whole = String(answer).trim();
+      if (Object.prototype.hasOwnProperty.call(opts, whole)) return true;
+      if (this.findBestMatch(whole, opts)) return true;
       const parts = answer
         .split(/[#;；,，\n]/)
         .map((a) => a.trim())
@@ -773,7 +1071,7 @@
         type: context.type || "",
       };
 
-      // 1) 免费题库：icodef v4 → v3（题干+选项，命中即停）
+      // 1) 免费题库：icodef v4 → v3 → 全能搜题 → 蜂巢（命中即停）
       const freeApis = this._getEnabledApis(0);
       let answer = await this._tryApis(freeApis, env, {
         validateOptions: true,
@@ -811,8 +1109,23 @@
         }
       }
 
-      if (enncyApis.length === 0 && zeApis.length === 0) {
-        log.add("未配置付费题库，搜题结束", "warning");
+      // 4) 扩展题库（tier 3）：只要「题库」页开关打开（MeTo 还需凭据）就参与查询
+      const extendedApis = this._getEnabledApis(3);
+      if (extendedApis.length > 0) {
+        log.add("继续尝试已启用的扩展题库…", "info");
+        answer = await this._tryApis(extendedApis, env);
+        if (answer) {
+          this._cacheSet(searchQuery, answer);
+          return answer;
+        }
+      }
+
+      if (
+        enncyApis.length === 0 &&
+        zeApis.length === 0 &&
+        extendedApis.length === 0
+      ) {
+        log.add("没有更多已启用的题库，搜题结束", "warning");
       }
       return null;
     },
@@ -836,13 +1149,14 @@
           headers: req.headers || {},
           data: req.data || "",
           timeout: Config.get("apiTimeout") || 8000,
+          ...(api.anonymous ? { anonymous: true, redirect: "error" } : {}),
           onload(resp) {
             if (resp.status < 200 || resp.status >= 300) {
               resolve(null);
               return;
             }
             try {
-              resolve(api.parseResponse(resp.responseText));
+              resolve(api.parseResponse(resp.responseText, env));
             } catch {
               resolve(null);
             }
@@ -2972,7 +3286,7 @@
               <div style="display:flex;justify-content:space-between;"><span>播放进度</span><span id="st-progress-val">--</span></div>
               <div style="display:flex;justify-content:space-between;"><span>当前倍速</span><span id="st-rate-val">${Config.get("playbackRate")}x</span></div>
               <div style="display:flex;justify-content:space-between;"><span>答题状态</span><span id="st-answer-val" style="color:#999;">空闲</span></div>
-              <div style="margin-top:6px;padding-top:6px;border-top:1px solid #eee;display:flex;justify-content:space-between;"><span>版本</span><span style="color:#999;">v1.2.0</span></div>
+              <div style="margin-top:6px;padding-top:6px;border-top:1px solid #eee;display:flex;justify-content:space-between;"><span>版本</span><span style="color:#999;">v1.2.1</span></div>
             </div>
           </div>
           <div class="tab-content" id="tc-log" style="display:none;"></div>
@@ -3010,14 +3324,14 @@
             </style>
             <div class="setting-group">
               <h4>题库管理</h4>
-              <p>密钥在本机油猴中保存，输入后移开焦点即生效。</p>
+              <p>开关即时生效：开启且凭据齐全的题库会用于自动答题，也可在「练习」页手动查询。密钥仅保存在本机和油猴存储中，输入后移开焦点即保存。</p>
               <div class="setting-row"><span>题库缓存</span><label class="toggle"><input type="checkbox" data-key="enableQuestionCache" ${Config.get("enableQuestionCache") ? "checked" : ""}><span class="slider"></span></label></div>
               <div class="setting-row"><span>icodef题库</span><label class="toggle"><input type="checkbox" data-key="enableApiIcodef" ${Config.get("enableApiIcodef") ? "checked" : ""}><span class="slider"></span></label></div>
               <div class="setting-row"><span>言溪题库</span><label class="toggle"><input type="checkbox" data-key="enableApiEnncy" ${Config.get("enableApiEnncy") ? "checked" : ""}><span class="slider"></span></label></div>
 <label class="setting-row"><span>言溪 Token</span><input type="password" autocomplete="off" spellcheck="false" data-key="enncyToken" id="practice-enncyToken" placeholder="未填写"></label>
               <div class="setting-row"><span>ZE题库</span><label class="toggle"><input type="checkbox" data-key="enableApiZaizhexue" ${Config.get("enableApiZaizhexue") ? "checked" : ""}><span class="slider"></span></label></div>
 <label class="setting-row"><span>ZE Token</span><input type="password" autocomplete="off" spellcheck="false" data-key="zaizhexueToken" id="practice-zaizhexueToken" placeholder="未填写"></label>
-<p>查询顺序为 icodef → 言溪 → ZE。付费题库按开关调用。</p></div><div class="setting-group"><h4>手动练习</h4><p>开关控制「练习」页的查询入口，icodef 共用上方开关。</p>
+<p>自动查询顺序：icodef → 全能搜题 → 蜂巢 → 言溪 → ZE → 题库海 → MeTo，命中即停。</p></div><div class="setting-group"><h4>扩展题库</h4><p>以下开关同样作用于自动答题与「练习」页。题库海可能扣费；MeTo 需同时填写 poolId 和 Token。</p>
               <div class="setting-row"><span>全能搜题</span><label class="toggle"><input type="checkbox" data-key="practiceFree" ${Config.get("practiceFree") ? "checked" : ""}><span class="slider"></span></label></div>
               <div class="setting-row"><span>蜂巢免费</span><label class="toggle"><input type="checkbox" data-key="practiceHive" ${Config.get("practiceHive") ? "checked" : ""}><span class="slider"></span></label></div>
               <div class="setting-row"><span>题库海 · 可能扣费</span><label class="toggle"><input type="checkbox" data-key="practiceHai" ${Config.get("practiceHai") ? "checked" : ""}><span class="slider"></span></label></div>
@@ -3138,7 +3452,7 @@
           (button.closest("details") || button).hidden = !show;
           if(show) available++;
         });
-        shadow.getElementById("practice-result").textContent = available ? "在「题库」页管理开关与密钥。" : "请先到「题库」页开启练习题库。";
+        shadow.getElementById("practice-result").textContent = available ? "在「题库」页管理开关与密钥。" : "请先到「题库」页开启对应题库。";
       };
       syncBanks();
       bindPractice(shadow);
